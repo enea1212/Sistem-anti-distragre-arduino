@@ -3,132 +3,152 @@
 #include <hd44780.h>
 #include <hd44780ioClass/hd44780_I2Cexp.h>
 
-#define PIN_FSR A0
-#define PIN_LED_ROSU 4
-#define PIN_LED_VERDE 5
-#define PIN_BUZZER 6
-#define PIN_BUTON 7
+// definire pini folositi de pe placa
+#define PIN_FSR        A0 // pin senzor de presiune 
+#define PIN_LED_ROSU   4    
+#define PIN_LED_VERDE  5    
+#define PIN_BUZZER     6  
+#define PIN_BUTON      7    
 
 hd44780_I2Cexp lcd;
 
-// ================= SENZOR =================
-int valoareZero = 0; //tara, cand nu se apasa pe senzor
-float grameFiltrate = 0;
-float factorCalibrare = 1.0;
+//constante de configurare 
+// pt senzorul de presiune
+const int PRAG_TELEFON_PUS = 15;   // Val minima filtrata peste care zicem ca telefonul e pus
+const float FACTOR_CALIBRARE = 1.0;
 
-// praguri de sensibilitatea alese prin test in serial-monitor
-const int PRAG_USOR = 15; // sub 15 - nu avem apasare
-//const int PRAG_MEDIU = 150; // intre 15 si 150 avem apasare usoara
-//const int PRAG_TARE = 400; // intre 150 si 400 avem apasarea medie iar peste 400 avem apasare foarte puternica
-
-// ================= DURATE =================
-// MOD_TEST = true -> toate duratele sunt in SECUNDE in loc de minute (pt teste / prezentare)
-const bool MOD_TEST = false;
+// duratele si modul pomodoro
+const bool MOD_TEST = true; //cand MOD_TEST = true, 1 unitate = 1 secunda (pt demo), pt utilizare reala se schimba in "false" adica 1 unitate = 1 minut = 60.000 ms
 const unsigned long UNITATE_MS = MOD_TEST ? 1000UL : 60000UL;
 
-// optiunile prin care trec apasarile scurte pe buton; 0 = mod Pomodoro
-const byte NR_OPTIUNI = 5;
-const byte DURATE_MIN[NR_OPTIUNI] = {15, 25, 45, 60, 0};
-byte optiuneDurata = 1; // implicit 25 min
+const byte NR_OPTIUNI = 5; //nr total de optiuni din meniu
+const byte DURATE_OPTIUNI[NR_OPTIUNI] = {15, 25, 45, 60, 0}; //lista de durate pe care le putem selecta prin apasarai scurte de buton, 0 este mod pomodoro
+const byte POMO_LUCRU = 25; //durata intervalului de studiu in mod pomodoro
+const byte POMO_PAUZA_SCURTA = 5; //durata pauzei intre 2 intervale consecutive de studiu
+const byte POMO_PAUZA_LUNGA = 15; //durata pauzei lungi, se activeaza dupa 4 cicluri complete de studiu
+const byte POMO_CICLURI_PANA_LA_PAUZA_LUNGA = 4; //nr de cicluri dupa care se ia pauza lunga
 
-// setari Pomodoro
-const byte POMO_LUCRU = 25;
-const byte POMO_PAUZA = 5;
-const byte POMO_PAUZA_LUNGA = 15;
-const byte POMO_CICLURI = 4; // dupa 4 intervale de lucru vine pauza lunga
+// pt buton
+const unsigned long DEBOUNCE_MS = 30; //ignora vibratiile mecanice la apasare
+const unsigned long PRAG_APASARE_LUNGA_MS = 1000; // 1s: iesire din meniul de statistici
+const unsigned long PRAG_APASARE_FOARTE_LUNGA_MS = 3000; // 3s: intrare statistici / abandon / reset
 
-// ================= BUTON =================
-const unsigned long DEBOUNCE_MS = 30;
-const unsigned long PRAG_LUNG_MS = 1000;        // apasare lunga: porneste sesiunea
-const unsigned long PRAG_FOARTE_LUNG_MS = 3000; // apasare foarte lunga: abandon sesiune
+// alarma cand ridicam telefonul
+const unsigned long TIMP_GRATIE_MS = 3000; // primele 3s: doar numaratoare pe ecran, fara sunet
+const unsigned long ALARMA_FAZA1_MS = 5000; // urmatoarele 5s: bip rar (1 pe secunda)
+const unsigned long ALARMA_FAZA2_MS = 10000; // pana la 10s: bip rapid (la 300 ms), apoi ton continuu
 
-enum EvButon { EV_NIMIC, EV_SCURT, EV_LUNG, EV_FOARTE_LUNG };
+// memoria eeprom
+const uint16_t SEMNATURA_EEPROM = 0x5A17;   // val aleasa aleator: verifica daca memoria a fost initializata la pornire
+const int ADRESA_EEPROM = 0; // adresa de start in mem (1024 octeti, 0...1023), salvam de la primul octet
 
-// ================= ALARMA (timp de gratie + alarma progresiva) =================
-const unsigned long GRATIE_MS = 3000; // timp de gratie dupa ridicarea telefonului, fara sunet
-const unsigned long FAZA1_MS = 5000;  // primele 5 s de alarma: bipuri rare (1 pe secunda)
-const unsigned long FAZA2_MS = 10000; // pana la 10 s: bipuri dese (la 300 ms), apoi sunet continuu
+//tipuri de date si variabile de stare
+enum EvenimentButon { EV_NIMIC, EV_SCURT, EV_LUNG, EV_FOARTE_LUNG };
 
-bool ultimaCitireButon = false;
-bool butonStabil = false;
-unsigned long momentSchimbareButon = 0;
-unsigned long butonApasatDeLa = 0;
-bool foarteLungTrimis = false;
+enum FazaCronometru { FAZA_INACTIVA, FAZA_LUCRU, FAZA_PAUZA, FAZA_TERMINATA }; // fazele interne ale cronometrului
 
-// ================= STARE SISTEM =================
-enum Faza { FAZA_NIMIC, FAZA_LUCRU, FAZA_PAUZA, FAZA_GATA };
-Faza faza = FAZA_NIMIC;
-
-bool modPomodoro = false;
-byte cicluPomodoro = 0; // cate intervale de lucru s-au terminat in sesiunea Pomodoro curenta
-bool pauzaLunga = false;
-
-unsigned long durataFazaMs = 0;   // durata totala a fazei curente (pt bara de progres)
-unsigned long timpRamasMs = 0;    // cat mai e din faza curenta
-unsigned long ultimulMillis = 0;  // pt a calcula cat timp a trecut intre doua loop-uri
-long ultimaSecundaAfisata = -1;   // timerul se rescrie pe LCD doar o data pe secunda
-int stareAnterioara = -1;         // ultima stare afisata
-unsigned long momentRidicare = 0; // cand a fost ridicat telefonul (intrarea in starea 3)
-int ultimaSecundaGratie = -1;     // countdown-ul afisat in timpul de gratie (0 = alarma pornita)
-long ultimulPasAlarma = -1;       // ultimul bip emis (ca fiecare bip sa sune o singura data)
-unsigned long studiuNesalvatMs = 0;
-
-// ================= STATISTICI (EEPROM) =================
-const uint16_t MAGIC_STAT = 0x5A17; // daca nu gasim valoarea asta in EEPROM, statisticile nu au fost initializate
-const int ADRESA_STAT = 0;
-
-struct Statistici {
-  uint16_t magic;
-  uint16_t terminate;     // sesiuni (intervale de lucru) duse pana la capat
-  uint16_t abandonate;    // sesiuni oprite cu apasare foarte lunga
-  uint16_t ridicari;      // de cate ori a fost ridicat telefonul peste timpul de gratie
-  uint32_t secundeStudiu; // timp total de studiu cu telefonul pe senzor
+// starile sistemului
+enum StareSistem {
+  STARE_ASTEPT_TELEFON, // telefonul nu este pus, asteptam asezarea 
+  STARE_ASTEPT_START, // telefon pus pe platforma, asteptam apasarea butonului pt start
+  STARE_LUCRU_ACTIV, // sesiune in desfasurare, telefonul sta pe senzor
+  STARE_ALARMA, // telefon ridicat in timpul sesiunii (gratie + alarma progresiva)
+  STARE_SESIUNE_GATA, // timpul a expirat cu succes, telefonul poate fi luat
+  STARE_PAUZA_POMODORO // pauza intre ciclurile Pomodoro (telefonul poate fi luat)
 };
-Statistici stat;
 
+//statisticile sunt grupate intr-un singur set de date
+struct Statistici {
+  uint16_t semn; //confirmare ca memoria a fost initializata
+  uint16_t terminate; // sesiuni de lucru duse pana la capat
+  uint16_t abandonate; // sesiuni oprite fortat (apasare 3s)
+  uint16_t ridicari; // ridicari ale telefonului care au depasit timpul de gratie
+  uint32_t secundeStudiu; // timp total acumulat cu telefonul pe senzor
+};
+
+// variabile senzor
+int valoareZero = 0; // tara senzorului masurata la pornire
+float greutateFiltrata = 0; // valoarea netezita cu filtru trece-jos
+
+// variabile buton
+bool ultimaCitireButon = false; // citire nefiltrata a pinului butonului
+bool butonStabil = false; // starea butonului dupa apasare, true = apasat, false = eliberat
+unsigned long momentSchimbareButon = 0; // momentul cand semnalul s-a schimbat ultima data, ne trebuie pt a masura secundele de debounce 
+unsigned long butonApasatDeLa = 0; // momentul cand butonul a fost apasat stabil, ne trebuie pt a calcula cat timp am tinut apasat
+bool eveniment3sDejaTrimis = false; // devine true dupa ce comanda de 3s s-a executat
+
+// variabile sesiune si cronometru
+FazaCronometru faza = FAZA_INACTIVA; // faza cronometrului, la pornire sta inactiv
+StareSistem stareAnterioara = (StareSistem)-1; // fortam desenarea initiala a ecranului
+byte optiuneDurata = 1; // optiunea aleasa din vector (0=15, 1=25, 2=45, 3=60, 4=pomodoro) implicit= index 1 (25 min/sec)
+bool modPomodoro = false; // arata daca sesiunea curenta este in mod pomodoro
+byte cicluPomodoro = 0; // numara cate sesiuni s-au terminat in faza pomodoro
+bool estePauzaLunga = false; // stabileste ce tip de pauza urmeaza in mod pomodoro
+
+unsigned long durataFazaMs = 0; // durata totala a fazei curente, pt bara de progres
+unsigned long timpRamasMs = 0; // cate ms au mai ramas pana la terminarea fazei curente
+unsigned long ultimulMillis = 0; // salveaza val lui millis() de la pasul anterior
+long ultimaSecundaAfisata = -1; // retine ultima secunda afisata ca sa rescriem timer-ul odata pe secunda sa nu palpie ecranul
+unsigned long studiuNesalvatMs = 0; // retine ms de studiu cat telefonul este pe senzor pt statistici
+
+// variabile alarma
+unsigned long momentRidicareTelefon = 0; // momentul cand telefonul a fost ridicat, pentru a putea numara timpul de gratie
+int ultimaSecundaGratie = -1; // ultima secunda la numaratoare de gratie, cand este 0 porneste alarma
+long ultimulPasAlarma = -1; // tine ultimul bip de la alarma ca sa sune o singura data pe interval
+
+Statistici stat; //instanta structurii
+
+// gestionare statistici in eeprom
 void salveazaStatistici() {
-  EEPROM.put(ADRESA_STAT, stat); // put scrie doar octetii care s-au schimbat
+  EEPROM.put(ADRESA_EEPROM, stat); // scrie doar octetii care s-au modificat (protejeaza memoria)
 }
 
 void resetStatistici() {
-  stat.magic = MAGIC_STAT;
-  stat.terminate = 0;
-  stat.abandonate = 0;
-  stat.ridicari = 0;
-  stat.secundeStudiu = 0;
+  stat = {SEMNATURA_EEPROM, 0, 0, 0, 0};
   salveazaStatistici();
 }
 
 void incarcaStatistici() {
-  EEPROM.get(ADRESA_STAT, stat);
-  if (stat.magic != MAGIC_STAT) {
-    resetStatistici(); // prima rulare: EEPROM-ul contine valori aleatoare
+  EEPROM.get(ADRESA_EEPROM, stat);
+  if (stat.semn != SEMNATURA_EEPROM) {
+    resetStatistici(); // prima pornire a placii: initializam memoria cu 0
   }
 }
 
-// muta timpul de studiu acumulat in statistici (secunde intregi)
-void adaugaStudiu() {
+void acumuleazaTimpStudiu() {
   stat.secundeStudiu += studiuNesalvatMs / 1000;
   studiuNesalvatMs %= 1000;
 }
 
-// ================= FUNCTII AJUTATOARE =================
 
-//citeste senzorul de mai multe ori pt a elimina fluctuatiile
-int citesteMedie(int esantioane) {
+//citire senzor si buton
+// media aritmetica a mai multor citiri pentru a elimina zgomotul electric
+int citesteMedieADC(int numarEsantioane) {
   long suma = 0;
-  for (int i = 0; i < esantioane; i++) {
+  for (int i = 0; i < numarEsantioane; i++) {
     suma += analogRead(PIN_FSR);
     delay(2);
   }
-  return suma / esantioane; //media artimetica a citirilor
+  return suma / numarEsantioane;
 }
 
-// citeste butonul cu debounce si intoarce evenimentul:
-// EV_SCURT (eliberat sub 1s), EV_LUNG (eliberat intre 1s si 3s),
-// EV_FOARTE_LUNG (trimis imediat ce butonul a fost tinut 3s)
-EvButon citesteButon() {
-  bool citire = (digitalRead(PIN_BUTON) == LOW);
+// calculeaza greutatea curenta pe platforma, calibrata si filtrata
+float citesteGreutateFiltrata() {
+  int citireBruta = citesteMedieADC(15) - valoareZero;
+  if (citireBruta < 0) citireBruta = 0;
+
+  float valoareCurenta = (float)citireBruta / FACTOR_CALIBRARE;
+
+  // filtru: 70% valoarea veche + 30% citirea noua (previne fluctuatiile bruste)
+  greutateFiltrata = 0.70 * greutateFiltrata + 0.30 * valoareCurenta;
+  if (greutateFiltrata < 1.5) greutateFiltrata = 0;
+
+  return greutateFiltrata;
+}
+
+// citeste butonul cu debounce software si clasifica apasarea (scurta / 1s / 3s)
+EvenimentButon citesteButon() {
+  bool citire = (digitalRead(PIN_BUTON) == LOW); // LOW = apasat (datorita INPUT_PULLUP)
   unsigned long acum = millis();
 
   if (citire != ultimaCitireButon) {
@@ -136,172 +156,131 @@ EvButon citesteButon() {
     momentSchimbareButon = acum;
   }
 
-  // acceptam schimbarea doar daca citirea a stat la fel DEBOUNCE_MS
+  // validam starea butonului doar dupa ce a ramas stabila 30 ms
   if (acum - momentSchimbareButon >= DEBOUNCE_MS && citire != butonStabil) {
     butonStabil = citire;
     if (butonStabil) {
       butonApasatDeLa = acum;
-      foarteLungTrimis = false;
-    } else if (!foarteLungTrimis) {
-      unsigned long durata = acum - butonApasatDeLa;
-      return (durata >= PRAG_LUNG_MS) ? EV_LUNG : EV_SCURT;
+      eveniment3sDejaTrimis = false;
+    } else if (!eveniment3sDejaTrimis) {
+      unsigned long durataApasare = acum - butonApasatDeLa;
+      return (durataApasare >= PRAG_APASARE_LUNGA_MS) ? EV_LUNG : EV_SCURT;
     }
   }
 
-  if (butonStabil && !foarteLungTrimis && acum - butonApasatDeLa >= PRAG_FOARTE_LUNG_MS) {
-    foarteLungTrimis = true;
+  // evenimentul de 3 secunde se declanseaza imediat ce pragul este atins (fara a astepta eliberarea)
+  if (butonStabil && !eveniment3sDejaTrimis && (acum - butonApasatDeLa >= PRAG_APASARE_FOARTE_LUNGA_MS)) {
+    eveniment3sDejaTrimis = true;
     return EV_FOARTE_LUNG;
   }
 
   return EV_NIMIC;
 }
 
-// scrie un text pe un rand al LCD-ului si completeaza cu spatii pana la 16 caractere
-void scrieRand(int rand, const char* text) {
-  char buf[17];
-  snprintf(buf, sizeof(buf), "%-16s", text);
+// afiseaza un text pe randul 0 sau 1 si umple restul pana la 16 caractere cu spatii
+void scrieRandLCD(int rand, const char* text) {
+  char linie[17];
+  snprintf(linie, sizeof(linie), "%-16s", text);
   lcd.setCursor(0, rand);
-  lcd.print(buf);
+  lcd.print(linie);
 }
 
-// caractere custom pt bara de progres: caracterul i are i coloane umplute (0..5)
-void creeazaCaractereBara() {
+// defineste 6 caractere grafice custom (0..5 coloane pline) pentru bara de progres
+void initializeazaCaractereBara() {
   for (byte i = 0; i <= 5; i++) {
-    byte model = (0x1F << (5 - i)) & 0x1F;
+    byte modelLinie = (0x1F << (5 - i)) & 0x1F;
     byte caracter[8];
     for (byte r = 0; r < 8; r++) {
-      caracter[r] = model;
+      caracter[r] = modelLinie;
     }
     lcd.createChar(i, caracter);
   }
 }
 
-// randul 0: "MM:SS " + bara de progres de 10 caractere (50 de pixeli)
-void afiseazaTimerSiBara() {
-  unsigned long totalSec = (timpRamasMs + 999) / 1000; // rotunjim in sus
-  char buf[8];
-  snprintf(buf, sizeof(buf), "%02lu:%02lu ", (totalSec / 60) % 100, totalSec % 60);
+// deseneaza pe randul 0 timpul ramas "MM:SS " urmat de bara de progres (10 celule = 50 pixeli)
+void afiseazaTimerSiBaraProgres() {
+  unsigned long secundeRamase = (timpRamasMs + 999) / 1000;
+  char timpText[8];
+  snprintf(timpText, sizeof(timpText), "%02lu:%02lu ", (secundeRamase / 60) % 100, secundeRamase % 60);
   lcd.setCursor(0, 0);
-  lcd.print(buf);
+  lcd.print(timpText);
 
-  unsigned long trecut = durataFazaMs - timpRamasMs;
-  int pixeli = (durataFazaMs > 0) ? (int)(trecut * 50UL / durataFazaMs) : 50;
+  unsigned long timpTrecut = durataFazaMs - timpRamasMs;
+  int pixeliPlini = (durataFazaMs > 0) ? (int)(timpTrecut * 50UL / durataFazaMs) : 50;
+
   for (int celula = 0; celula < 10; celula++) {
-    int p = pixeli - celula * 5;
-    if (p < 0) p = 0;
-    if (p > 5) p = 5;
-    lcd.write((uint8_t)p);
+    int pixeliCelula = constrain(pixeliPlini - celula * 5, 0, 5);
+    lcd.write((uint8_t)pixeliCelula);
   }
 }
 
-// 3 bipuri scurte la finalul unei faze
-void bipFinal() {
+void opresteBuzzer() {
+  noTone(PIN_BUZZER);
+  digitalWrite(PIN_BUZZER, HIGH); // blocheaza tranzistorul modulului (activ pe LOW)
+}
+
+void emiteBipFinal() {
   for (int i = 0; i < 3; i++) {
-    tone(PIN_BUZZER, 1000, 150);
-    delay(250);
+    tone(PIN_BUZZER, 1000);
+    delay(150);
+    opresteBuzzer();
+    delay(100);
   }
-  noTone(PIN_BUZZER);
 }
 
-// afiseaza un mesaj pe ambele randuri pentru cateva secunde
-void mesajTemporar(const char* r0, const char* r1, unsigned long ms) {
-  scrieRand(0, r0);
-  scrieRand(1, r1);
-  delay(ms);
-  ultimulMillis = millis(); // nu numaram pauza asta ca timp trecut
+void afiseazaMesajTemporar(const char* rand0, const char* rand1, unsigned long durataMs) {
+  scrieRandLCD(0, rand0);
+  scrieRandLCD(1, rand1);
+  delay(durataMs);
+  ultimulMillis = millis(); // ignoram intarzierea mesajului in calculul cronometrului
 }
 
-// porneste o faza (lucru sau pauza) cu durata data in unitati (minute / secunde in MOD_TEST)
-void pornesteFaza(Faza f, byte unitati) {
-  faza = f;
-  durataFazaMs = (unsigned long)unitati * UNITATE_MS;
-  timpRamasMs = durataFazaMs;
-  ultimaSecundaAfisata = -1;
-  stareAnterioara = -1; // fortam redesenarea LCD-ului
-}
-
-void pornesteSesiune() {
-  modPomodoro = (DURATE_MIN[optiuneDurata] == 0);
-  cicluPomodoro = 0;
-  pornesteFaza(FAZA_LUCRU, modPomodoro ? POMO_LUCRU : DURATE_MIN[optiuneDurata]);
-}
-
-// timerul de lucru a ajuns la 0
-void finalLucru() {
-  adaugaStudiu();
-  stat.terminate++;
-  salveazaStatistici();
-
-  if (modPomodoro) {
-    cicluPomodoro++;
-    pauzaLunga = (cicluPomodoro % POMO_CICLURI == 0);
-    pornesteFaza(FAZA_PAUZA, pauzaLunga ? POMO_PAUZA_LUNGA : POMO_PAUZA);
-  } else {
-    faza = FAZA_GATA;
-    stareAnterioara = -1;
-  }
-  bipFinal();
-}
-
-void abandoneazaSesiune() {
-  noTone(PIN_BUZZER);
-  adaugaStudiu();
-  stat.abandonate++;
-  salveazaStatistici();
-  faza = FAZA_NIMIC;
-  stareAnterioara = -1;
-  tone(PIN_BUZZER, 150, 600);
-  mesajTemporar("Sesiune", "abandonata", 1500);
-}
-
-// ================= MOD STATISTICI (buton tinut apasat la pornire) =================
-void afiseazaPaginaStat(byte pagina) {
+void afiseazaPaginaStatistici(byte pagina) {
   char r0[17], r1[17];
   if (pagina == 0) {
     snprintf(r0, sizeof(r0), "Terminate: %u", (unsigned)stat.terminate);
     snprintf(r1, sizeof(r1), "Abandonate: %u", (unsigned)stat.abandonate);
   } else if (pagina == 1) {
-    unsigned long minute = stat.secundeStudiu / 60;
+    unsigned long minuteTotale = stat.secundeStudiu / 60;
     snprintf(r0, sizeof(r0), "Ridicari: %u", (unsigned)stat.ridicari);
-    snprintf(r1, sizeof(r1), "Studiu: %luh%02lum", minute / 60, minute % 60);
+    snprintf(r1, sizeof(r1), "Studiu: %luh%02lum", minuteTotale / 60, minuteTotale % 60);
   } else {
     snprintf(r0, sizeof(r0), "Reset statistici");
     snprintf(r1, sizeof(r1), "tine apasat 3s");
   }
-  scrieRand(0, r0);
-  scrieRand(1, r1);
+  scrieRandLCD(0, r0);
+  scrieRandLCD(1, r1);
 }
 
-// scurt = pagina urmatoare, lung = iesire, foarte lung pe pagina 3 = reset
-void modStatistici() {
-  scrieRand(0, "Statistici");
-  scrieRand(1, "Elibereaza buton");
-  while (digitalRead(PIN_BUTON) == LOW) {
-    delay(10);
-  }
+// meniu interactiv: apasare scurta = pagina urmatoare, 1s = iesire, 3s pe pagina 3 = reset
+void ruleazaMeniuStatistici() {
+  scrieRandLCD(0, "Statistici");
+  scrieRandLCD(1, "Elibereaza buton");
+  while (digitalRead(PIN_BUTON) == LOW) delay(10);
   delay(50);
 
   byte pagina = 0;
-  bool redesenare = true;
+  bool necesitaRedesare = true;
+
   while (true) {
-    if (redesenare) {
-      afiseazaPaginaStat(pagina);
-      redesenare = false;
+    if (necesitaRedesare) {
+      afiseazaPaginaStatistici(pagina);
+      necesitaRedesare = false;
     }
 
-    EvButon ev = citesteButon();
+    EvenimentButon ev = citesteButon();
     if (ev == EV_SCURT) {
       pagina = (pagina + 1) % 3;
-      redesenare = true;
+      necesitaRedesare = true;
     } else if (ev == EV_LUNG) {
       return;
     } else if (ev == EV_FOARTE_LUNG) {
       if (pagina == 2) {
         resetStatistici();
-        scrieRand(0, "Statistici");
-        scrieRand(1, "resetate!");
+        scrieRandLCD(0, "Statistici");
+        scrieRandLCD(1, "resetate!");
         delay(1500);
-        redesenare = true;
+        necesitaRedesare = true;
       } else {
         return;
       }
@@ -310,277 +289,310 @@ void modStatistici() {
   }
 }
 
-// ================= SETUP =================
-//ruleaza o singura data la pornirea placii
-void setup() {
-  Serial.begin(9600);
-
-  //setam pinii de la led ca iesiri
-  pinMode(PIN_LED_ROSU, OUTPUT);
-  pinMode(PIN_LED_VERDE, OUTPUT);
-
-  //pinul de la buzzer setat ca iesire
-  pinMode(PIN_BUZZER, OUTPUT);
-  digitalWrite(PIN_BUZZER, LOW);
-
-  //activeam rezistorul intern pull-up:pinul citeste high cand nu apasam si low cand apasam
-  pinMode(PIN_BUTON, INPUT_PULLUP);
-
-  lcd.begin(16, 2);
-  creeazaCaractereBara();
-  incarcaStatistici();
-
-  // butonul tinut apasat la pornire -> afisam statisticile
-  if (digitalRead(PIN_BUTON) == LOW) {
-    modStatistici();
-  }
-
-  lcd.clear();
-  lcd.print("Calibrare...");
-  lcd.setCursor(0, 1);
-  lcd.print("Nu atinge!");
-
-  delay(2000);
-  valoareZero = citesteMedie(50);
-
-  lcd.clear();
-  ultimulMillis = millis();
+//sesiuni 
+void pornesteFaza(FazaCronometru fazaNoua, byte unitati) {
+  faza = fazaNoua;
+  durataFazaMs = (unsigned long)unitati * UNITATE_MS;
+  timpRamasMs = durataFazaMs;
+  ultimaSecundaAfisata = -1;
+  stareAnterioara = (StareSistem)-1;
 }
 
-// ================= LOOP =================
-// functia loop ruleaza bucla la infinit
-void loop() {
+void pornesteSesiune() {
+  modPomodoro = (DURATE_OPTIUNI[optiuneDurata] == 0);
+  cicluPomodoro = 0;
+  pornesteFaza(FAZA_LUCRU, modPomodoro ? POMO_LUCRU : DURATE_OPTIUNI[optiuneDurata]);
+}
 
-  unsigned long acum = millis();
-  unsigned long trecut = acum - ultimulMillis;
-  ultimulMillis = acum;
+void finalizeazaIntervalLucru() {
+  acumuleazaTimpStudiu();
+  stat.terminate++;
+  salveazaStatistici();
 
-  int citireBruta = citesteMedie(15) - valoareZero; //citestemedia a 15 esantionari si scadem val 0 pt a obtine doar forta
-
-  //eliminam val zgomot
-  if (citireBruta < 0) {
-    citireBruta = 0;
+  if (modPomodoro) {
+    cicluPomodoro++;
+    estePauzaLunga = (cicluPomodoro % POMO_CICLURI_PANA_LA_PAUZA_LUNGA == 0);
+    pornesteFaza(FAZA_PAUZA, estePauzaLunga ? POMO_PAUZA_LUNGA : POMO_PAUZA_SCURTA);
+  } else {
+    faza = FAZA_TERMINATA;
+    stareAnterioara = (StareSistem)-1;
   }
+  emiteBipFinal();
+}
 
-  float grame = (float)citireBruta / factorCalibrare; //convertim citirea in nr cu virgula
+void abandoneazaSesiune() {
+  opresteBuzzer();
+  acumuleazaTimpStudiu();
+  stat.abandonate++;
+  salveazaStatistici();
+  faza = FAZA_INACTIVA;
+  stareAnterioara = (StareSistem)-1;
+  tone(PIN_BUZZER, 150, 600);
+  afiseazaMesajTemporar("Sesiune", "abandonata", 1500);
+}
 
-  grameFiltrate = 0.70 * grameFiltrate + 0.30 * grame; // 0.70 si 0.30 sunt stabilite prin test in serial-monitor
-
-  //daca val finala scade aproape de 0, fortam la 0
-  if (grameFiltrate < 1.5) {
-    grameFiltrate = 0;
-  }
-
-  Serial.println(grameFiltrate);
-
-  bool telefonPrezent = (grameFiltrate >= PRAG_USOR);
-  EvButon ev = citesteButon();
-
+// gestioneaza tranzitiile cronometrului in functie de telefon si buton
+void actualizeazaCronometru(bool telefonPrezent, EvenimentButon ev, unsigned long timpTrecutMs) {
   switch (faza) {
-    case FAZA_NIMIC:
+    case FAZA_INACTIVA:
       if (telefonPrezent) {
-        //ca inainte: telefonul pus + butonul apasat -> sesiunea porneste imediat
-        //(!foarteLungTrimis = apasarea nu a fost deja folosita, ex. la abandon)
-        if (butonStabil && !foarteLungTrimis) {
-          foarteLungTrimis = true; // ignoram restul acestei apasari (sa nu abandoneze daca tinem mult)
+        // telefon pus + buton apasat = pornire sesiune
+        if (butonStabil && !eveniment3sDejaTrimis) {
+          eveniment3sDejaTrimis = true; // previne abandonul imediat daca utilizatorul tine apasat
           pornesteSesiune();
         }
       } else if (ev == EV_SCURT) {
-        //fara telefon pe senzor: apasarile scurte schimba durata
+        // telefon lipsa + apasare scurta = schimbam durata sesiunii
         optiuneDurata = (optiuneDurata + 1) % NR_OPTIUNI;
-        stareAnterioara = -1; // redesenam durata aleasa
+        stareAnterioara = (StareSistem)-1;
       } else if (ev == EV_FOARTE_LUNG) {
-        //fara telefon pe senzor: buton tinut 3 s -> meniul de statistici
-        modStatistici();
+        // telefon lipsa + apasare 3s = deschidem statisticile
+        ruleazaMeniuStatistici();
         lcd.clear();
-        stareAnterioara = -1;      // redesenam ecranul de start
-        ultimulMillis = millis();  // timpul petrecut in meniu nu conteaza
+        stareAnterioara = (StareSistem)-1;
+        ultimulMillis = millis();
       }
       break;
 
     case FAZA_LUCRU:
       if (ev == EV_FOARTE_LUNG) {
         abandoneazaSesiune();
-        break;
+        return;
       }
+      // timpul scade doar cat timp telefonul ramane pe senzor
       if (telefonPrezent) {
-        //timerul scade doar cat timp telefonul e pe senzor
-        unsigned long dt = (trecut < timpRamasMs) ? trecut : timpRamasMs;
+        unsigned long dt = min(timpTrecutMs, timpRamasMs);
         timpRamasMs -= dt;
         studiuNesalvatMs += dt;
         if (timpRamasMs == 0) {
-          finalLucru();
+          finalizeazaIntervalLucru();
         }
       }
       break;
 
     case FAZA_PAUZA:
       if (ev == EV_FOARTE_LUNG) {
-        faza = FAZA_NIMIC;
-        stareAnterioara = -1;
-        mesajTemporar("Pomodoro", "oprit", 1500);
-        break;
+        faza = FAZA_INACTIVA;
+        stareAnterioara = (StareSistem)-1;
+        afiseazaMesajTemporar("Pomodoro", "oprit", 1500);
+        return;
       }
-      // in pauza timpul curge indiferent unde e telefonul
-      timpRamasMs = (trecut < timpRamasMs) ? timpRamasMs - trecut : 0;
+      // in pauza cronometrul merge chiar daca telefonul este ridicat
+      timpRamasMs = (timpTrecutMs < timpRamasMs) ? (timpRamasMs - timpTrecutMs) : 0;
       if (timpRamasMs == 0) {
-        // pauza s-a terminat -> incepe automat urmatorul interval de lucru
         pornesteFaza(FAZA_LUCRU, POMO_LUCRU);
-        bipFinal();
+        emiteBipFinal();
       }
       break;
 
-    case FAZA_GATA:
-      // dupa ce sesiunea s-a terminat si telefonul a fost luat, revenim la starea initiala
+    case FAZA_TERMINATA:
+      // cand utilizatorul ridica telefonul dupa finalizarea sesiunii, resetam sistemul
       if (!telefonPrezent) {
-        faza = FAZA_NIMIC;
+        faza = FAZA_INACTIVA;
       }
       break;
   }
+}
 
-  int stareCurenta = 0;
-  if (faza == FAZA_NIMIC) {
-    stareCurenta = telefonPrezent ? 1 : 0; // 0 - fara telefon, 1 - asteptam START
-  } else if (faza == FAZA_LUCRU) {
-    stareCurenta = telefonPrezent ? 2 : 3; // 2 - sesiune activa, 3 - alarma
-  } else if (faza == FAZA_GATA) {
-    stareCurenta = 4; // sesiune terminata, telefonul poate fi luat
-  } else {
-    stareCurenta = 5; // pauza Pomodoro, telefonul poate fi luat
+// combina faza cronometrului si prezenta telefonului intr-o singura stare
+StareSistem determinaStareSistem(bool telefonPrezent) {
+  if (faza == FAZA_INACTIVA)  return telefonPrezent ? STARE_ASTEPT_START : STARE_ASTEPT_TELEFON;
+  if (faza == FAZA_LUCRU)     return telefonPrezent ? STARE_LUCRU_ACTIV  : STARE_ALARMA;
+  if (faza == FAZA_TERMINATA) return STARE_SESIUNE_GATA;
+  return STARE_PAUZA_POMODORO;
+}
+
+// gestioneaza timpul de gratie de 3s si cele 3 trepte de intensitate ale alarmei
+void gestioneazaAlarmaProgresiva(unsigned long acum) {
+  unsigned long timpDeLaRidicare = acum - momentRidicareTelefon;
+
+  // etapa 0: Timp de gratie (3, 2, 1 secunde fara sunet)
+  if (timpDeLaRidicare < TIMP_GRATIE_MS) {
+    int secundeRamase = (int)((TIMP_GRATIE_MS - timpDeLaRidicare + 999) / 1000);
+    if (secundeRamase != ultimaSecundaGratie) {
+      ultimaSecundaGratie = secundeRamase;
+      char mesaj[17];
+      snprintf(mesaj, sizeof(mesaj), "Pune-l la loc %d", secundeRamase);
+      scrieRandLCD(1, mesaj);
+    }
+    return;
   }
 
-  //actualizam iesirile LCD, LED, BUZZER doar cand se schimba starea
-  if (stareCurenta != stareAnterioara) {
-    stareAnterioara = stareCurenta;
+  // gratia a expirat = inregistram abaterea in statistici o singura data
+  if (ultimaSecundaGratie != 0) {
+    ultimaSecundaGratie = 0;
+    scrieRandLCD(1, "PUNE-L LA LOC!");
+    stat.ridicari++;
+    salveazaStatistici();
+  }
+
+  unsigned long timpAlarma = timpDeLaRidicare - TIMP_GRATIE_MS;
+
+ if (timpAlarma < ALARMA_FAZA1_MS) {
+    // treapta 1 (0..5s): primele 150 ms suna, restul pana la 1000 ms sta oprit (HIGH)
+    if ((timpAlarma % 1000) < 150) {
+      tone(PIN_BUZZER, 250);
+    } else {
+      opresteBuzzer();
+    }
+  } else if (timpAlarma < ALARMA_FAZA2_MS) {
+    // treapta 2 (5..10s): primele 150 ms suna, urmatoarele 150 ms sta oprit (HIGH)
+    if (((timpAlarma - ALARMA_FAZA1_MS) % 300) < 150) {
+      tone(PIN_BUZZER, 250);
+    } else {
+      opresteBuzzer();
+    }
+  } else {
+    // treapta 3 (>10s): sunet continuu + clipire rapida a LED-ului rosu
+    if (ultimulPasAlarma != -2) {
+      ultimulPasAlarma = -2;
+      tone(PIN_BUZZER, 250);
+    }
+    digitalWrite(PIN_LED_ROSU, ((timpAlarma / 200) % 2 == 0) ? HIGH : LOW);
+  }
+}
+
+// actualizeaza ecranul LCD, LED-urile si sunetul la schimbarea starii sau a secundei
+void actualizeazaIesiri(StareSistem stare, unsigned long acum) {
+  if (stare != stareAnterioara) {
+    stareAnterioara = stare;
     ultimaSecundaAfisata = -1;
 
-    if (stareCurenta == 0 || stareCurenta == 1) {
-      //randul 0: durata aleasa (se schimba cu apasari scurte cat telefonul NU e pus)
+    // randul 0 in asteptare: afiseaza durata selectata
+    if (stare == STARE_ASTEPT_TELEFON || stare == STARE_ASTEPT_START) {
       char buf[17];
-      if (DURATE_MIN[optiuneDurata] == 0) {
+      if (DURATE_OPTIUNI[optiuneDurata] == 0) {
         snprintf(buf, sizeof(buf), "Mod: Pomodoro");
       } else {
-        snprintf(buf, sizeof(buf), "Durata: %u %s", DURATE_MIN[optiuneDurata], MOD_TEST ? "sec" : "min");
+        snprintf(buf, sizeof(buf), "Durata: %u %s", DURATE_OPTIUNI[optiuneDurata], MOD_TEST ? "sec" : "min");
       }
-      scrieRand(0, buf);
+      scrieRandLCD(0, buf);
     }
 
-    if (stareCurenta == 0) {
-      //starea 0 - asteptam sa se puna telefonul
-      scrieRand(1, "Pune telefonul!");
-      digitalWrite(PIN_LED_ROSU, HIGH);
-      digitalWrite(PIN_LED_VERDE, LOW);
-      noTone(PIN_BUZZER);
-    }
-    else if (stareCurenta == 1) {
-      //starea 1 - telefon pus, asteptam apasarea butonului
-      scrieRand(1, "Apasa START");
-      digitalWrite(PIN_LED_ROSU, LOW);
-      digitalWrite(PIN_LED_VERDE, HIGH);
-      noTone(PIN_BUZZER);
-    }
-    else if (stareCurenta == 2) {
-      //starea 2 - sesiune in progres
-      if (modPomodoro) {
-        char buf[17];
-        snprintf(buf, sizeof(buf), "Lucru %u/%u", (unsigned)(cicluPomodoro % POMO_CICLURI + 1), (unsigned)POMO_CICLURI);
-        scrieRand(1, buf);
-      } else {
-        scrieRand(1, "Sesiune activa");
-      }
-      digitalWrite(PIN_LED_ROSU, LOW);
-      digitalWrite(PIN_LED_VERDE, HIGH);
-      noTone(PIN_BUZZER);
-    }
-    else if (stareCurenta == 3) {
-      //starea 3 - telefon ridicat inainte de finalul timerului
-      //incepe timpul de gratie; alarma propriu-zisa e tratata mai jos, in functie de timp
-      momentRidicare = acum;
-      ultimaSecundaGratie = -1;
-      ultimulPasAlarma = -1;
-      digitalWrite(PIN_LED_ROSU, HIGH);
-      digitalWrite(PIN_LED_VERDE, LOW);
-      noTone(PIN_BUZZER);
-    }
-    else if (stareCurenta == 4) {
-      //starea 4 - timerul a expirat, sesiune incheiata
-      scrieRand(0, "Sesiune gata!");
-      scrieRand(1, "Poti lua telef.");
-      digitalWrite(PIN_LED_ROSU, LOW);
-      digitalWrite(PIN_LED_VERDE, HIGH);
-      noTone(PIN_BUZZER);
-    }
-    else if (stareCurenta == 5) {
-      //starea 5 - pauza Pomodoro, telefonul poate fi luat
-      scrieRand(1, pauzaLunga ? "Pauza lunga" : "Pauza");
-      digitalWrite(PIN_LED_ROSU, LOW);
-      digitalWrite(PIN_LED_VERDE, LOW);
-      noTone(PIN_BUZZER);
+    switch (stare) {
+      case STARE_ASTEPT_TELEFON:
+        scrieRandLCD(1, "Pune telefonul!");
+        digitalWrite(PIN_LED_ROSU, HIGH);
+        digitalWrite(PIN_LED_VERDE, LOW);
+        opresteBuzzer();
+        break;
+
+      case STARE_ASTEPT_START:
+        scrieRandLCD(1, "Apasa START");
+        digitalWrite(PIN_LED_ROSU, LOW);
+        digitalWrite(PIN_LED_VERDE, HIGH);
+        opresteBuzzer();
+        break;
+
+      case STARE_LUCRU_ACTIV:
+        if (modPomodoro) {
+          char buf[17];
+          snprintf(buf, sizeof(buf), "Lucru %u/%u",
+                   (unsigned)(cicluPomodoro % POMO_CICLURI_PANA_LA_PAUZA_LUNGA + 1),
+                   (unsigned)POMO_CICLURI_PANA_LA_PAUZA_LUNGA);
+          scrieRandLCD(1, buf);
+        } else {
+          scrieRandLCD(1, "Sesiune activa");
+        }
+        digitalWrite(PIN_LED_ROSU, LOW);
+        digitalWrite(PIN_LED_VERDE, HIGH);
+        opresteBuzzer();
+        break;
+
+      case STARE_ALARMA:
+        momentRidicareTelefon = acum;
+        ultimaSecundaGratie = -1;
+        ultimulPasAlarma = -1;
+        digitalWrite(PIN_LED_ROSU, HIGH);
+        digitalWrite(PIN_LED_VERDE, LOW);
+        opresteBuzzer();
+        break;
+
+      case STARE_SESIUNE_GATA:
+        scrieRandLCD(0, "Sesiune gata!");
+        scrieRandLCD(1, "Poti lua telef.");
+        digitalWrite(PIN_LED_ROSU, LOW);
+        digitalWrite(PIN_LED_VERDE, HIGH);
+        opresteBuzzer();
+        break;
+
+      case STARE_PAUZA_POMODORO:
+        scrieRandLCD(1, estePauzaLunga ? "Pauza lunga" : "Pauza");
+        digitalWrite(PIN_LED_ROSU, LOW);
+        digitalWrite(PIN_LED_VERDE, LOW);
+        opresteBuzzer();
+        break;
     }
   }
 
-  // timer + bara de progres, rescrise o data pe secunda
+  // actualizare timer si bara de progres o data pe secunda
   if (faza == FAZA_LUCRU || faza == FAZA_PAUZA) {
     long secundaCurenta = (timpRamasMs + 999) / 1000;
     if (secundaCurenta != ultimaSecundaAfisata) {
       ultimaSecundaAfisata = secundaCurenta;
-      afiseazaTimerSiBara();
+      afiseazaTimerSiBaraProgres();
     }
   }
 
-  // timp de gratie + alarma progresiva (idee preluata din branch-ul feature-grace-alarma-buton)
-  if (stareCurenta == 3) {
-    unsigned long scurs = acum - momentRidicare;
-
-    if (scurs < GRATIE_MS) {
-      // timp de gratie: fara sunet, doar numaratoare inversa 3, 2, 1
-      int secunde = (int)((GRATIE_MS - scurs + 999) / 1000);
-      if (secunde != ultimaSecundaGratie) {
-        ultimaSecundaGratie = secunde;
-        char buf[17];
-        snprintf(buf, sizeof(buf), "Pune-l la loc %d", secunde);
-        scrieRand(1, buf);
-      }
-    } else {
-      unsigned long t = scurs - GRATIE_MS; // timp de la pornirea alarmei
-
-      if (ultimaSecundaGratie != 0) {
-        // gratia a expirat -> alarma porneste; abia acum numaram ridicarea in statistici
-        ultimaSecundaGratie = 0;
-        scrieRand(1, "PUNE-L LA LOC!");
-        stat.ridicari++;
-        salveazaStatistici();
-      }
-
-      if (t < FAZA1_MS) {
-        // faza 1: bip de 100 ms la fiecare secunda
-        long pas = t / 1000;
-        if (pas != ultimulPasAlarma) {
-          ultimulPasAlarma = pas;
-          tone(PIN_BUZZER, 250, 100);
-        }
-      } else if (t < FAZA2_MS) {
-        // faza 2: bip de 100 ms la fiecare 300 ms
-        long pas = 1000 + (long)((t - FAZA1_MS) / 300);
-        if (pas != ultimulPasAlarma) {
-          ultimulPasAlarma = pas;
-          tone(PIN_BUZZER, 250, 100);
-        }
-      } else {
-        // faza 3: sunet continuu + LED rosu care clipeste
-        if (ultimulPasAlarma != -2) {
-          ultimulPasAlarma = -2;
-          tone(PIN_BUZZER, 250);
-        }
-        digitalWrite(PIN_LED_ROSU, ((t / 200) % 2) == 0 ? HIGH : LOW);
-      }
-    }
+  if (stare == STARE_ALARMA) {
+    gestioneazaAlarmaProgresiva(acum);
   }
 
-  // LED-ul verde clipeste in ultimul minut al sesiunii de lucru
-  if (stareCurenta == 2 && timpRamasMs <= UNITATE_MS) {
+  // in ultima unitate de timp (ultimul minut / ultima secunda), LED-ul verde clipeste
+  if (stare == STARE_LUCRU_ACTIV && timpRamasMs <= UNITATE_MS) {
     digitalWrite(PIN_LED_VERDE, (acum / 500) % 2);
   }
+}
+
+
+// loop si setup
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(PIN_LED_ROSU, OUTPUT);
+  pinMode(PIN_LED_VERDE, OUTPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+  pinMode(PIN_BUTON, INPUT_PULLUP);
+
+  lcd.begin(16, 2);
+  initializeazaCaractereBara();
+  incarcaStatistici();
+
+  // daca butonul este tinut apasat la alimentarea placii, intram direct in statistici
+  if (digitalRead(PIN_BUTON) == LOW) {
+    ruleazaMeniuStatistici();
+  }
+
+  // calibrarea initiala a senzorului de presiune
+  lcd.clear();
+  lcd.print("Calibrare...");
+  lcd.setCursor(0, 1);
+  lcd.print("Nu atinge!");
+  delay(2000);
+  valoareZero = citesteMedieADC(50);
+
+  lcd.clear();
+  ultimulMillis = millis();
+}
+
+void loop() {
+  unsigned long acum = millis();
+  unsigned long timpTrecutMs = acum - ultimulMillis;
+  ultimulMillis = acum;
+
+  // 1. citim intrarile (senzorul de presiune si butonul)
+  float greutate = citesteGreutateFiltrata();
+  Serial.println(greutate);
+  bool telefonPrezent = (greutate >= PRAG_TELEFON_PUS);
+  EvenimentButon evenimentButon = citesteButon();
+
+  // 2. actualizam logica cronometrului si stabilim starea curenta
+  actualizeazaCronometru(telefonPrezent, evenimentButon, timpTrecutMs);
+  StareSistem stareCurenta = determinaStareSistem(telefonPrezent);
+
+  // 3. actualizam afisajul lcd, led-urile si alarma
+  actualizeazaIesiri(stareCurenta, acum);
 
   delay(50);
 }
